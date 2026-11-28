@@ -141,6 +141,11 @@ export function clearToken() {
 
 let cache = { token: '', expiresAt: 0, email: '' }
 
+/** 丢掉内存里的 access token，下一次请求会重新换一个（401 之后重试用）。 */
+export function forgetAccessToken() {
+  cache = { token: '', expiresAt: 0, email: cache.email }
+}
+
 /** 已经知道的账号邮箱（token.json 里存过）。 */
 export function cachedEmail() {
   if (cache.email !== '') return cache.email
@@ -181,7 +186,7 @@ function driveError(status, payload) {
   const detail = payload && payload.error && typeof payload.error.message === 'string'
     ? payload.error.message
     : ''
-  if (status === 401) return new GdError('授权过期了，点「断开」再重新授权一次', 'auth')
+  if (status === 401) return new GdError('登录状态过期了，正在换一个新的', 'expired')
   if (status === 403) {
     if (/insufficient|scope|permission/i.test(detail)) return new GdError('这个账号没给 Drive 读取权限，重新授权一次', 'auth')
     if (/rate|quota|limit/i.test(detail)) return new GdError('Drive 请求太频繁了，等一会儿再试')
@@ -327,20 +332,36 @@ export async function listDrive(options = {}) {
 
 let flow = null
 
-/** 关掉正在等的授权回跳，清掉一次性秘密。 */
-export function closeAuth() {
-  if (!flow) return
-  const active = flow
-  flow = null
-  if (active.timer) clearTimeout(active.timer)
-  try {
-    active.server.close()
-    if (typeof active.server.closeAllConnections === 'function') active.server.closeAllConnections()
-  } catch {
-    // 已经关了。
+/**
+ * 停掉一次授权：关监听、清定时器、丢一次性秘密。
+ * 已建立的连接不动 —— 回跳的响应还写在那条连接上。
+ */
+function stopFlow(active) {
+  if (!active) return
+  if (flow === active) flow = null
+  if (active.timer) {
+    clearTimeout(active.timer)
+    active.timer = null
   }
   active.state = ''
   active.verifier = ''
+  try {
+    active.server.close()
+  } catch {
+    // 已经关了。
+  }
+}
+
+/** 关掉正在等的授权回跳（连已建立的连接一起断掉），清掉一次性秘密。 */
+export function closeAuth() {
+  const active = flow
+  if (!active) return
+  stopFlow(active)
+  try {
+    if (typeof active.server.closeAllConnections === 'function') active.server.closeAllConnections()
+  } catch {
+    // 已经没了。
+  }
 }
 
 /** 拿授权码换 token。 */
@@ -412,20 +433,23 @@ async function callback(request, response, handlers) {
     const message = reason === 'access_denied'
       ? '你在 Google 页面上取消了授权'
       : `Google 没给授权（${reason}）`
-    closeAuth()
+    reply(400, message)
+    stopFlow(active)
     if (handlers.onFailure) handlers.onFailure(message)
-    return reply(400, message)
+    return
   }
   const code = url.searchParams.get('code') || ''
   if (code === '') {
-    closeAuth()
+    reply(400, 'Google 没返回授权码。')
+    stopFlow(active)
     if (handlers.onFailure) handlers.onFailure('Google 没返回授权码，重新试一次')
-    return reply(400, 'Google 没返回授权码。')
+    return
   }
   const verifier = active.verifier
   const redirectUri = active.redirectUri
   const client = active.client
-  closeAuth()
+  // 先停止接受新连接（已经建立的这条连接还在，响应要写回去），再去换 token。
+  stopFlow(active)
   try {
     const tokens = await exchange({ code, verifier, redirectUri, client })
     const email = await fetchEmail(tokens.accessToken, 8000)
@@ -441,12 +465,12 @@ async function callback(request, response, handlers) {
       expiresAt: Date.now() + tokens.expiresIn * 1000,
       email,
     }
+    reply(200, '授权成功，回到 DSH 就能看到文件了。')
     if (handlers.onSuccess) handlers.onSuccess({ email })
-    return reply(200, '授权成功，回到 DSH 就能看到文件了。')
   } catch (error) {
     const message = error instanceof GdError ? error.message : '授权没完成，重新试一次'
+    reply(400, message)
     if (handlers.onFailure) handlers.onFailure(message)
-    return reply(400, message)
   }
 }
 
@@ -469,7 +493,10 @@ export function startAuth(client, handlers = {}) {
         }
       })
     })
-    const onListenError = (error) => reject(error)
+    const onListenError = () => {
+      // 具体原因（端口被占、权限）对用户没意义，给一句能照着做的。
+      reject(new GdError('本机没能起授权回跳服务，稍等几秒再点一次授权'))
+    }
     server.once('error', onListenError)
     server.listen(0, '127.0.0.1', () => {
       server.removeListener('error', onListenError)
@@ -484,7 +511,7 @@ export function startAuth(client, handlers = {}) {
         } catch {
           // 没起来。
         }
-        reject(new GdError('本机没有可用端口，接不到 Google 的回跳'))
+        reject(new GdError('本机没有可用端口，接不到 Google 的回跳，稍后再点一次授权'))
         return
       }
       const redirectUri = `http://127.0.0.1:${port}${CALLBACK_PATH}`

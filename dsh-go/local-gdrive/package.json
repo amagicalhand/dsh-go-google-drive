@@ -16,7 +16,11 @@
     "v": 1,
     "title": { "zh": "Google Drive", "en": "Google Drive" },
     "icon": "cloud",
+    "wants": ["draft"],
     "contributes": {
+      "composer.actions": [
+        { "id": "search-drive", "label": { "zh": "搜 Drive", "en": "Search" }, "icon": "search" }
+      ],
       "composer.strip": [
         { "id": "drive-status", "icon": "cloud", "text": { "zh": "Drive", "en": "Drive" }, "panel": "drive" }
       ],

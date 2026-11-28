@@ -10,8 +10,8 @@
  * 不在视图或清单里放任何密钥。
  */
 import {
-  cachedEmail, clearToken, closeAuth, displayDir, fetchEmail, getAccessToken, hasToken,
-  listDrive, readClientSecret, startAuth,
+  cachedEmail, clearToken, closeAuth, displayDir, fetchEmail, forgetAccessToken, GdError,
+  getAccessToken, hasToken, listDrive, readClientSecret, startAuth,
 } from './google.js'
 
 export const name = 'local-gdrive'
@@ -39,6 +39,7 @@ const state = {
   authNote: '',
   loading: false,
   loaded: false,
+  loadedAt: 0,
 }
 
 let panelEmit = null
@@ -219,6 +220,18 @@ function currentFolderId() {
   return last && typeof last.id === 'string' && last.id !== '' ? last.id : ROOT_ID
 }
 
+/** 按当前浏览位置发一次请求。 */
+function listOnce(token) {
+  return listDrive({
+    accessToken: token,
+    kind: state.request.kind,
+    folderId: state.request.kind === 'folder' ? currentFolderId() : ROOT_ID,
+    query: state.request.query,
+    pageToken: state.request.pageToken,
+    pageSize: PAGE_SIZE,
+  })
+}
+
 async function load(options = {}) {
   const reset = options.reset === true
   const gen = ++loadGen
@@ -226,21 +239,28 @@ async function load(options = {}) {
   state.status = t('正在读取…', 'Loading…')
   push()
   try {
-    const token = await getAccessToken()
+    let token = await getAccessToken()
     if (gen !== loadGen) return
     if (state.account === '') {
       const email = cachedEmail() !== '' ? cachedEmail() : await fetchEmail(token)
       if (gen !== loadGen) return
       if (email !== '') state.account = email
     }
-    const page = await listDrive({
-      accessToken: token,
-      kind: state.request.kind,
-      folderId: state.request.kind === 'folder' ? currentFolderId() : ROOT_ID,
-      query: state.request.query,
-      pageToken: state.request.pageToken,
-      pageSize: PAGE_SIZE,
-    })
+    let page
+    try {
+      page = await listOnce(token)
+    } catch (error) {
+      // access token 过期（401）：丢掉内存里的那个，换一个再试一次，
+      // 不让用户为了一个刚过期十分钟的 token 重新走授权。
+      if (error instanceof GdError && error.code === 'expired') {
+        forgetAccessToken()
+        token = await getAccessToken()
+        if (gen !== loadGen) return
+        page = await listOnce(token)
+      } else {
+        throw error
+      }
+    }
     if (gen !== loadGen) return
     state.items = reset ? page.files : state.items.concat(page.files)
     state.nextPageToken = page.nextPageToken
@@ -252,7 +272,8 @@ async function load(options = {}) {
     }
   } catch (error) {
     if (gen !== loadGen) return
-    const message = error && typeof error.message === 'string' && error.message !== ''
+    // 只有我们自己翻好的话才给用户看；其它异常一律说人话。
+    const message = error instanceof GdError && error.message !== ''
       ? error.message
       : t('读取失败，稍后再试', 'Could not read Drive')
     state.status = message
@@ -263,6 +284,7 @@ async function load(options = {}) {
     if (gen === loadGen) {
       state.loading = false
       state.loaded = true
+      state.loadedAt = Date.now()
       push()
     }
   }
@@ -349,9 +371,8 @@ function browseView(caps) {
 }
 
 function authView(caps) {
-  const version = supportsInputs(caps) ? 2 : 1
+  // 这里全是 v1 基础组件，不写 v:2：老 App 也能画，也不会触发 v2 配色校正提示。
   return {
-    v: version,
     type: 'stack',
     title: t('Google Drive', 'Google Drive'),
     children: [
@@ -370,11 +391,11 @@ function authView(caps) {
           [t('授权状态', 'Sign-in'), { $: 'data.tokenState' }],
         ],
       },
-      { type: 'callout', text: { $: 'data.authNote' }, tone: 'info' },
+      { type: 'callout', text: { $: 'data.authNote' } },
       {
         type: 'actions',
         items: [
-          { label: t('开始授权', 'Authorize'), action: 'start-auth', style: 'primary' },
+          { label: t('开始授权', 'Authorize'), action: 'start-auth' },
           { label: t('重新检查', 'Check again'), action: 'check-auth', icon: 'refresh' },
         ],
       },
@@ -450,7 +471,9 @@ const actions = {
       push()
       return { link: flow.url, toast: t('在浏览器里完成授权', 'Finish in the browser') }
     } catch (error) {
-      const message = error && typeof error.message === 'string' ? error.message : t('授权没起来，再试一次', 'Could not start sign-in')
+      const message = error instanceof GdError && error.message !== ''
+        ? error.message
+        : t('授权没起来，再试一次', 'Could not start sign-in')
       return { toast: clip(message, 38) }
     }
   },
@@ -491,7 +514,9 @@ const actions = {
 
   open: (scope, event) => {
     setLocale(event && event.locale)
-    const value = event && event.value && typeof event.value === 'object' ? event.value : {}
+    const raw = event && event.value && typeof event.value === 'object' ? event.value : {}
+    // args 可能直接就是 value，也可能包一层 { id, args }；两种都认。
+    const value = raw.args && typeof raw.args === 'object' ? raw.args : raw
     const id = typeof value.id === 'string' ? value.id : ''
     const url = typeof value.url === 'string' ? value.url : ''
     const label = typeof value.name === 'string' ? value.name : ''
@@ -511,7 +536,9 @@ const actions = {
     setLocale(event && event.locale)
     const typed = queryOf(event)
     const query = typed !== '' ? typed : state.query.trim()
-    if (query === '') return { toast: t('先在输入框里写文件名', 'Type a file name first') }
+    if (query === '') {
+      return { toast: t('没拿到搜索词：改用输入框上方的「搜 Drive」', 'No query: use the search button above') }
+    }
     state.query = query
     state.request = { kind: 'search', query, pageToken: '' }
     startLoad(true)
@@ -576,6 +603,22 @@ export function apply(ctx) {
       })
     }
 
+    // 输入框上方的胶囊：把输入框里的字当关键词搜 Drive（不发送消息）。
+    dshGo.on('search-drive', (scope, event) => {
+      setLocale(event && event.locale)
+      if (!isBrowsing()) {
+        return { open: `panel:${PANEL_ID}`, toast: t('先连上 Drive', 'Connect Drive first') }
+      }
+      const draft = scope && typeof scope.draft === 'string' ? scope.draft.trim() : ''
+      if (draft === '') return { open: `panel:${PANEL_ID}` }
+      const query = clip(draft, 100)
+      state.query = query
+      state.request = { kind: 'search', query, pageToken: '' }
+      state.loaded = false
+      startLoad(true)
+      return { open: `panel:${PANEL_ID}`, toast: t(`搜「${clip(query, 16)}」`, `Searching "${clip(query, 16)}"`) }
+    })
+
     // 状态条：一行「Drive 已连接 / 未连接」，点开面板。
     dshGo.strip(STRIP_ID, (scope, emit, caps) => {
       setLocale(caps && caps.locale)
@@ -592,7 +635,9 @@ export function apply(ctx) {
         setLocale(caps && caps.locale)
         panelEmit = emit
         emit(snapshot())
-        if (isBrowsing() && !state.loaded && !state.loading) startLoad(true)
+        // 隔了一分钟以上再打开面板就重新读一次，别一直看的是旧列表。
+        const stale = state.loaded && Date.now() - state.loadedAt > 60_000
+        if (isBrowsing() && !state.loading && (!state.loaded || stale)) startLoad(true)
         return () => {
           if (panelEmit === emit) panelEmit = null
         }
