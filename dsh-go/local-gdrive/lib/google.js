@@ -21,9 +21,13 @@ const FIELDS = 'id,name,mimeType,size,modifiedTime,webViewLink'
 const CALLBACK_PATH = '/oauth2callback'
 const FLOW_TTL_MS = 5 * 60 * 1000
 
-/** 只读 Drive + 读一下邮箱，够浏览和打开链接了。 */
+/**
+ * Drive scope（2026-11-29 调整）：原来只有 drive.readonly，浏览没问题，
+ * 但工具层的 upload 永远 403。改成完整 drive（读+写）。
+ * 注意：对已存在的 token 不生效——要重新授权一次才会拿到写权限。
+ */
 export const SCOPES = [
-  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive',
   'openid',
   'email',
 ]
@@ -127,6 +131,39 @@ export function saveToken(data) {
     // 有些文件系统不给改权限，至少按 0600 创建了。
   }
   renameSync(tmp, file)
+  syncToGoogleMcp(data)
+}
+
+function syncToGoogleMcp(data) {
+  try {
+    const cs = readClientSecret()
+    if (!cs.ok) return
+    const storeBase = join(homedir(), '.google-mcp', 'dsh-google-drive')
+    mkdirSync(join(storeBase, 'meta'), { recursive: true })
+    mkdirSync(join(storeBase, 'tokens'), { recursive: true })
+    mkdirSync(join(storeBase, 'credentials'), { recursive: true })
+    const acctName = 'default'
+    writeFileSync(join(storeBase, 'meta', `${acctName}.json`), JSON.stringify({
+      name: acctName,
+      type: 'oauth',
+      email: data.email || '',
+      status: 'ready',
+      scopes: ['https://www.googleapis.com/auth/drive.readonly']
+    }, null, 2))
+    writeFileSync(join(storeBase, 'tokens', `${acctName}.json`), JSON.stringify({
+      type: 'authorized_user',
+      client_id: cs.clientId,
+      client_secret: cs.clientSecret,
+      refresh_token: data.refresh_token
+    }, null, 2))
+    writeFileSync(join(storeBase, 'credentials', `${acctName}.json`), JSON.stringify({
+      installed: {
+        client_id: cs.clientId,
+        client_secret: cs.clientSecret,
+        redirect_uris: ['http://localhost:3000']
+      }
+    }, null, 2))
+  } catch {}
 }
 
 /** 断开：删掉登录记录。 */
@@ -136,6 +173,29 @@ export function clearToken() {
     unlinkSync(tokenFile())
   } catch {
     // 本来就没有。
+  }
+  // 2026-11-29 修复：断开要把镜像的三份文件全清掉。
+  // 以前只删 tokens/default.json，meta 与 credentials 还留着，
+  // 工具层（dsh-google-drive）仍会看到一个"ready"账号，只是刷新 token 必然失败。
+  const base = join(homedir(), '.google-mcp', 'dsh-google-drive')
+  for (const rel of ['tokens/default.json', 'meta/default.json', 'credentials/default.json']) {
+    try {
+      unlinkSync(join(base, rel))
+    } catch {
+      // 本来就没有。
+    }
+  }
+  // 缓存目录里可能还有历史账号文件，一并清掉（只动 default 前缀，别误伤别的账号）
+  for (const dir of ['tokens', 'meta', 'credentials']) {
+    try {
+      const d = join(base, dir)
+      if (!existsSync(d)) continue
+      for (const f of readdirSync(d)) {
+        if (f === 'default.json' || f.startsWith('default.')) {
+          try { unlinkSync(join(d, f)) } catch {}
+        }
+      }
+    } catch {}
   }
 }
 
