@@ -3,7 +3,7 @@
 >
 > 这个 fork 在上游基础上加了两块东西，让它完整适配 [dsh-go 手机 App](https://github.com/deepseek-ai/deepseek-harness)：
 >
-> - **`local-gdrive/`** —— dsh-go 原生面板插件：在手机上浏览 / 搜索你的 Google Drive、OAuth 授权与断开，凭证与下面的工具层自动双向同步（`~/.google-mcp/dsh-go-google-drive/`）。安装：整个目录放到 `$DSH_HOME/dsh-go/plugins/local-gdrive`。
+> - **`dsh-go/local-gdrive/`** —— dsh-go 原生面板插件：在手机上浏览 / 搜索你的 Google Drive、OAuth 授权与断开，凭证与下面的工具层自动双向同步（`~/.google-mcp/dsh-go-google-drive/`）。安装：整个目录放到 `$DSH_HOME/dsh-go/plugins/local-gdrive`。
 > - **Agent 读盘能力** —— 本插件的 `google_drive_list_accounts / list_files / search_files / download_file / upload_file` 工具对 dsh-go 的 agent 同样可用：包括 dsh-fish 养的“大肥鱼”。她能列目录、按名搜文件、把云端的电子书 / PDF 下载到本地读，也能把本地产物传回云端（下载路径被钳制在会话工作区内）。
 > - **inject 修复** —— `credentials` 从必注入改为可选：没有挂凭据服务的 profile 现在也能正常启动（工具层退回兼容文件存储）。
 >
